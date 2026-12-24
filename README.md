@@ -1,60 +1,12 @@
 # Code Inspector MCP
 
-Kotlin/Android 프로젝트의 코드 품질을 검사하는 [MCP](https://modelcontextprotocol.io) 서버.
-Detekt, Ktlint, Android Lint를 병렬 실행하고, 복잡도·중복도·커버리지 메트릭을 분석하여 10점 만점 품질 점수를 산출한다.
+An [MCP](https://modelcontextprotocol.io) server that lets Claude Code check a Kotlin or Android project. It runs Detekt, Ktlint and Android Lint together and turns their findings into one score out of 10, with a pass or fail.
 
-## 설치
+**한국어 요약:** Claude Code에서 Kotlin/Android 프로젝트의 코드 품질을 검사하는 MCP 서버예요. Detekt·Ktlint·Android Lint를 동시에 돌려 10점 만점 점수로 합치고, 복잡도·중복·테스트 커버리지도 함께 보여 줘요. 아직 0.1.0 초기 버전이라 아래 [Known gaps](#known-gaps)를 먼저 읽어 주세요.
 
-```bash
-# uv 사용
-uv pip install -e .
+Ask Claude to inspect a project and the summary has this shape (made-up numbers):
 
-# 또는 pip
-pip install -e .
-```
-
-### 필수 도구
-
-검사기를 사용하려면 아래 도구가 시스템에 설치되어 있어야 한다:
-
-| 검사기 | 설치 방법 |
-|--------|----------|
-| [Detekt](https://detekt.dev) | `brew install detekt` 또는 Gradle 플러그인 |
-| [Ktlint](https://pinterest.github.io/ktlint) | `brew install ktlint` |
-| Android Lint | Android Gradle 프로젝트에 포함 (`./gradlew lintDebug`) |
-
-설치되지 않은 검사기는 자동으로 건너뛰고 결과에 `not installed`로 표시된다.
-
-### Claude Code에 등록
-
-`claude mcp add` 또는 `~/.claude.json`에 직접 추가:
-
-```json
-{
-  "mcpServers": {
-    "code-inspector": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/code-inspector-mcp", "code-inspector"]
-    }
-  }
-}
-```
-
-## MCP 도구
-
-### `inspect`
-
-코드 품질 검사를 실행하고 점수를 반환한다.
-
-| 파라미터 | 타입 | 기본값 | 설명 |
-|---------|------|-------|------|
-| `path` | string | `"."` | 검사할 프로젝트 경로 |
-| `scope` | string | `"changed"` | `"changed"` (git diff 대상만) 또는 `"all"` (전체) |
-| `fix` | bool | `false` | 통과 실패 시 수정 제안 포함 |
-| `threshold` | float | 설정값 또는 `7.0` | 합격 기준 점수 (10점 만점) |
-
-반환 예시:
-```
+```text
 detekt: 8.5/10 ✅
 ktlint: 9.2/10 ✅
 android_lint: ⚠️ (not installed)
@@ -64,27 +16,72 @@ coverage: 72.5%
 overall: 8.8/10 PASS ✅
 ```
 
-### `inspect_init`
+The full result also lists each issue with its file, line, rule, message and severity.
 
-프로젝트의 모든 Kotlin 파일과 메타데이터를 수집한다. Claude가 분석하여 `.code-inspector.json` 설정을 생성하는 데 사용한다.
+## What is interesting here
 
-- 모든 `.kt`/`.kts` 파일 내용 수집
-- `detekt.yml`, `build.gradle` 등 설정 파일 수집
-- 아키텍처 패턴 감지 (ViewModel, Repository, UseCase, Compose, Hilt 등)
+- **Three report formats, one issue model.** Detekt XML, Ktlint JSON and Android Lint XML are parsed into the same `Issue` type, so scoring and filtering do not care which tool found a problem. See [`models.py`](src/code_inspector/models.py) and [`inspectors/`](src/code_inspector/inspectors).
+- **A tool that is not installed is left out of the score.** The checks run concurrently. A tool that is not found is marked unavailable, and the overall score is a weighted average of the rest. A tool that starts and then fails is different: it scores 0 (see [Known gaps](#known-gaps)). See `inspect` in [`server.py`](src/code_inspector/server.py).
+- **The score accounts for project size.** Deductions are divided by the number of Kotlin files, so ten warnings cost a small project more than a large one. See [`scoring.py`](src/code_inspector/scoring.py).
+- **Claude can write the config.** `inspect_init` returns the project's Kotlin sources, build files and hints such as "uses Compose" or "uses Hilt". Claude can read those, then save suitable settings through `inspect_config`.
 
-### `inspect_config`
+## How it works
 
-`.code-inspector.json` 설정 파일을 읽기/수정/초기화한다.
+```mermaid
+flowchart LR
+  C[Claude Code] -->|inspect| S[MCP server]
+  S --> D[Detekt]
+  S --> K[Ktlint]
+  S --> A[Android Lint]
+  D --> I[Shared issue list]
+  K --> I
+  A --> I
+  I --> O[Weighted score, pass or fail]
+  S --> M[Complexity, duplication, coverage]
+  M --> R[Result]
+  O --> R
+```
 
-| 파라미터 | 타입 | 기본값 | 설명 |
-|---------|------|-------|------|
-| `path` | string | `"."` | 프로젝트 경로 |
-| `action` | string | `"read"` | `"read"`, `"update"`, `"reset"` |
-| `updates` | dict | `null` | 부분 업데이트할 설정 (`action="update"` 시) |
+Each tool's score is `10 - (sum of deductions / Kotlin files × 10)`, never below 0. By default an error deducts 0.3, a warning 0.1 and an info 0.05. Ktlint issues all count as warnings.
 
-## 설정
+Complexity, duplication and coverage are reported next to the score. They do not change it.
 
-프로젝트 루트에 `.code-inspector.json`을 생성하거나, `inspect_init` → `inspect_config`로 자동 생성한다.
+| Metric | How it is measured |
+|---|---|
+| Complexity | Regex count of branch keywords per function, plus one. The summary shows how many files have a function over the limit |
+| Duplication | Hash comparison of every 5-line window, ignoring blank lines and lines that start a comment |
+| Coverage | Line counters from an existing JaCoCo XML report. It does not run your tests |
+
+## Quick start
+
+You need [uv](https://docs.astral.sh/uv/) and **Python 3.13 or newer**. The package metadata says 3.10, but the ignore filter uses a `pathlib` method added in 3.13.
+
+```bash
+git clone https://github.com/kangraemin/code-inspector-mcp.git
+claude mcp add code-inspector -- uv run --python 3.13 --directory /path/to/code-inspector-mcp code-inspector
+```
+
+Then install the checkers you want:
+
+| Checker | What the server looks for |
+|---|---|
+| [Detekt](https://detekt.dev) | A `detekt-cli` command on your PATH. Homebrew's `detekt` formula installs it as `detekt`, so add a link or wrapper named `detekt-cli` |
+| [Ktlint](https://github.com/ktlint/ktlint) | A `ktlint` command on your PATH (`brew install ktlint`) |
+| Android Lint | An executable `gradlew` in the project root. The server runs `./gradlew lintDebug` |
+
+## Tools
+
+| Tool | Parameters | What it does |
+|---|---|---|
+| `inspect` | `path` (`"."`), `scope` (`"changed"` or `"all"`), `fix` (`false`), `threshold` (config value or `7.0`) | Runs the checks. With `fix=true`, a failing result also groups issues by rule. It never edits your code |
+| `inspect_init` | `path` | Returns Kotlin files, root config files, modules and architecture hints. Files over 50,000 characters are listed without content |
+| `inspect_config` | `path`, `action` (`"read"`, `"update"`, `"reset"`), `updates` | Reads or merges settings. `reset` deletes the config file |
+
+`inspect_init` sends all that source text to Claude in one reply, so expect it to be large on a big project.
+
+## Configuration
+
+Settings live in `.code-inspector.json` at the root of the inspected project. Every field is optional. These are the defaults:
 
 ```json
 {
@@ -96,38 +93,36 @@ overall: 8.8/10 PASS ✅
   },
   "metrics": {
     "complexity": { "enabled": true, "max_per_function": 15 },
-    "duplication": { "enabled": true, "min_tokens": 100 },
+    "duplication": { "enabled": true },
     "coverage": { "enabled": true, "min_percent": 80.0 }
   },
-  "severity_weights": {
-    "error": 0.3,
-    "warning": 0.1,
-    "info": 0.05
-  },
+  "severity_weights": { "error": 0.3, "warning": 0.1, "info": 0.05 },
   "ignore": ["**/generated/**", "**/build/**"]
 }
 ```
 
-### 검사기 가중치
+If you write `inspectors` yourself, list all three tools with their weights. A tool or weight you leave out counts as `1.0`, not as the default above.
 
-전체 점수는 각 검사기 점수의 가중 평균이다. 기본값은 Detekt 40%, Ktlint 30%, Android Lint 30%.
+The schema also accepts `duplication.min_tokens`, the per-tool `config` and `disabled_rules`, and an `architecture` block. The checks do not use them yet.
 
-### 점수 산출
+## Known gaps
 
+- **`scope="changed"` currently checks the whole project.** The path filter is passed to `git diff` in a form git rejects, and the server then falls back to a full scan.
+- **The Gradle fallback for Detekt does not read Gradle's report.** Without `detekt-cli`, a successful `./gradlew detekt` is scored 10 with no issues listed. If the project has a `gradlew` but no `detekt` task, the command fails and Detekt scores 0.
+- **A checker that starts but fails scores 0** and still counts toward the overall score.
+- `&&` and `||` are counted toward complexity only when written without spaces around them.
+- If no checker is available, the overall score is 0 and the result is a fail.
+- Duplicate windows overlap, so the duplication figure is a rough signal and can exceed 100%.
+- With several Android Lint or JaCoCo reports in a project, only the first one found is read.
+- There is no automated test suite in the repository.
+
+## Project layout
+
+```text
+src/code_inspector/
+  server.py       the three MCP tools
+  inspectors/     Detekt, Ktlint and Android Lint runners and parsers
+  metrics/        complexity, duplication, coverage
+  scoring.py      score formula
+  config.py       settings and defaults
 ```
-score = 10 - min(raw_deductions / total_files * 10, 10.0)
-```
-
-심각도별 감점: error 0.3점, warning 0.1점, info 0.05점.
-
-## 메트릭
-
-| 메트릭 | 분석 방식 | 설정 |
-|--------|----------|------|
-| **Complexity** | 분기 키워드 카운트 (if/when/for/while/catch/&&/\|\|) | `max_per_function`: 함수당 최대 복잡도 |
-| **Duplication** | 5줄 슬라이딩 윈도우 MD5 해시 비교 | `min_tokens`: 최소 토큰 수 |
-| **Coverage** | JaCoCo XML 리포트 파싱 | `min_percent`: 최소 커버리지 % |
-
-## 라이선스
-
-MIT
